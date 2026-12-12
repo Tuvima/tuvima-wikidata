@@ -11,6 +11,9 @@ public sealed class BridgeResolutionResult
 
     public WikidataFailureKind? FailureKind { get; init; }
 
+    /// <summary>Earliest next attempt requested by the provider, in UTC.</summary>
+    public DateTimeOffset? RetryAtUtc { get; init; }
+
     public string? FailureMessage { get; init; }
 
     public BridgeResolutionStrategy MatchedBy { get; init; } = BridgeResolutionStrategy.NotResolved;

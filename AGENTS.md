@@ -8,7 +8,9 @@ Two NuGet packages:
 - `Tuvima.Wikidata` — core library, zero external dependencies
 - `Tuvima.Wikidata.AspNetCore` — W3C Reconciliation API middleware for ASP.NET Core
 
-## Architecture (v3.13.0)
+## Architecture (v3.14.0)
+
+Version 3.14.0 overlaps independent bridge ID searches within the existing concurrency and host limits. A provider outage during title fallback returns `Failed` with a `FailureKind`. `WikidataProviderException.RetryAtUtc` and `BridgeResolutionResult.RetryAtUtc` expose the provider deadline when present. Set `WikidataReconcilerOptions.MaxInlineRetryAfter` to return longer waits to a scheduler and defer new uncached calls to that host until the deadline. The default `null` keeps inline retries.
 
 `WikidataReconciler` is a thin **facade** that owns a shared `ReconcilerContext` (HttpClient, options, search/fetcher/scorer/type-checker collaborators, shared provider-safe HTTP pipeline, response cache hook, diagnostics, and per-host limiters) and exposes focused **sub-services** as properties:
 

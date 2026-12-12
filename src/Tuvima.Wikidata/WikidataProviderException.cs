@@ -22,6 +22,9 @@ public sealed class WikidataProviderException : Exception
 
     public WikidataFailureKind Kind { get; }
 
+    /// <summary>Earliest next attempt requested by the provider, in UTC.</summary>
+    public DateTimeOffset? RetryAtUtc { get; init; }
+
     public HttpStatusCode? StatusCode { get; }
 
     public Uri? RequestUri { get; }

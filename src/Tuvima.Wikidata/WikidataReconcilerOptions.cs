@@ -73,6 +73,9 @@ public sealed class WikidataReconcilerOptions
     /// </summary>
     public int MaxRetries { get; init; } = 3;
 
+    /// <summary>Return longer provider waits to a durable scheduler. Null keeps inline retries.</summary>
+    public TimeSpan? MaxInlineRetryAfter { get; init; }
+
     /// <summary>
     /// Base delay for exponential retry backoff when Retry-After is absent.
     /// Default is 1 second.

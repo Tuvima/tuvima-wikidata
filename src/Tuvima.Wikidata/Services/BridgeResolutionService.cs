@@ -116,45 +116,32 @@ public sealed class BridgeResolutionService
         var lookupResults = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
         var lookupFailures = new Dictionary<string, WikidataProviderException>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var lookup in distinctLookups)
+        var concurrency = Math.Max(1, Math.Min(_ctx.Options.MaxConcurrency, _ctx.Options.WikidataRateLimit.MaxConcurrentRequests));
+        await foreach (var (index, outcome) in BoundedAsync.StreamAsync(
+            distinctLookups, concurrency, LookupAsync, cancellationToken).ConfigureAwait(false))
+        {
+            var lookup = distinctLookups[index];
+            if (outcome.Failure is { } failure)
+                lookupFailures[lookup.LookupKey] = failure;
+            else
+                lookupResults[lookup.LookupKey] = outcome.Ids;
+            completedWorkUnits++;
+            ReportProgress(WikidataProgressPhases.ExternalIdLookup, null, completedItems, requests.Count,
+                completedWorkUnits, totalWorkUnits, stopwatch, "Completed a bridge lookup.");
+        }
+
+        async Task<(IReadOnlyList<string> Ids, WikidataProviderException? Failure)> LookupAsync(
+            ResolvedBridgeIdentifier lookup, CancellationToken token)
         {
             try
             {
-                ReportProgress(
-                    WikidataProgressPhases.ExternalIdLookup,
-                    correlationKey: null,
-                    completedItems,
-                    requests.Count,
-                    completedWorkUnits,
-                    totalWorkUnits,
-                    stopwatch,
-                    $"Looking up {lookup.PropertyId}:{lookup.NormalizedValue}.");
-
-                var qids = await _ctx.SearchClient
-                    .SearchByExternalIdAsync(lookup.PropertyId, lookup.NormalizedValue, 20, cancellationToken)
-                    .ConfigureAwait(false);
-                lookupResults[lookup.LookupKey] = qids;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
+                var ids = await _ctx.SearchClient.SearchByExternalIdAsync(
+                    lookup.PropertyId, lookup.NormalizedValue, 20, token).ConfigureAwait(false);
+                return (ids, null);
             }
             catch (WikidataProviderException ex)
             {
-                lookupFailures[lookup.LookupKey] = ex;
-            }
-            finally
-            {
-                completedWorkUnits++;
-                ReportProgress(
-                    WikidataProgressPhases.ExternalIdLookup,
-                    correlationKey: null,
-                    completedItems,
-                    requests.Count,
-                    completedWorkUnits,
-                    totalWorkUnits,
-                    stopwatch,
-                    "Completed a bridge lookup.");
+                return ([], ex);
             }
         }
 
@@ -242,7 +229,7 @@ public sealed class BridgeResolutionService
                     ex.Message,
                     diagnostics,
                     stopwatch.Elapsed,
-                    before);
+                    before, ex.RetryAtUtc);
             }
 
             completedItems++;
@@ -329,9 +316,11 @@ public sealed class BridgeResolutionService
             .Select(i => i.LookupKey)
             .Where(lookupFailures.ContainsKey)
             .Select(key => lookupFailures[key])
+            .OrderByDescending(error => error.RetryAtUtc)
             .FirstOrDefault();
 
-        if (failedLookup is not null && string.IsNullOrWhiteSpace(request.Title))
+        if (failedLookup is not null && (string.IsNullOrWhiteSpace(request.Title) ||
+            failedLookup.Kind != WikidataFailureKind.NotFound))
         {
             return BuildFailure(
                 request.CorrelationKey,
@@ -340,7 +329,7 @@ public sealed class BridgeResolutionService
                 failedLookup.Message,
                 diagnostics,
                 stopwatch.Elapsed,
-                before);
+                before, failedLookup.RetryAtUtc);
         }
 
         ReportProgress(
@@ -381,7 +370,7 @@ public sealed class BridgeResolutionService
                 failedLookup.Message,
                 diagnostics,
                 stopwatch.Elapsed,
-                before);
+                before, failedLookup.RetryAtUtc);
         }
 
         diagnostics.CompletedPhase = WikidataProgressPhases.Failed;
@@ -536,7 +525,7 @@ public sealed class BridgeResolutionService
         catch (WikidataProviderException ex)
         {
             diagnostics.Warnings.Add($"text-fallback-provider-failure:{ex.Kind}");
-            return [];
+            throw;
         }
     }
 
@@ -668,7 +657,8 @@ public sealed class BridgeResolutionService
         string message,
         BridgeDiagnosticsBuilder diagnostics,
         TimeSpan providerLatency,
-        WikidataDiagnosticsSnapshot? before = null)
+        WikidataDiagnosticsSnapshot? before = null,
+        DateTimeOffset? retryAtUtc = null)
     {
         var after = before ?? new WikidataDiagnosticsSnapshot();
         diagnostics.CompletedPhase = WikidataProgressPhases.Failed;
@@ -677,6 +667,7 @@ public sealed class BridgeResolutionService
             CorrelationKey = correlationKey,
             Status = status,
             FailureKind = failureKind,
+            RetryAtUtc = retryAtUtc,
             FailureMessage = message,
             Diagnostics = before is null
                 ? diagnostics.Build(providerLatency, after, after)

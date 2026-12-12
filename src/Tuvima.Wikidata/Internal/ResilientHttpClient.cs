@@ -17,6 +17,7 @@ internal sealed class ResilientHttpClient : IDisposable
     private readonly object _requestGate = new();
     private readonly Dictionary<string, SharedRequest> _inFlight = new(StringComparer.Ordinal);
     private readonly HashSet<SharedRequest> _activeRequests = [];
+    private readonly Dictionary<string, DateTimeOffset> _deferredHosts = new(StringComparer.OrdinalIgnoreCase);
     private bool _disposed;
     private bool _limitersDisposed;
     private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
@@ -205,11 +206,14 @@ internal sealed class ResilientHttpClient : IDisposable
             var stopwatch = Stopwatch.StartNew();
             HttpStatusCode? statusCode = null;
             RetryConditionHeaderValue? retryAfter = null;
+            DateTimeOffset? retryAt = null;
 
             try
             {
+                CheckDeferredHost(request.Host);
                 using var limiterLease = await WaitForLimiterAsync(request.Host, cancellationToken)
                     .ConfigureAwait(false);
+                CheckDeferredHost(request.Host);
 
                 using var attemptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 // HttpClient.Timeout ends at the headers when ResponseHeadersRead is used.
@@ -227,10 +231,12 @@ internal sealed class ResilientHttpClient : IDisposable
 
                 statusCode = response.StatusCode;
                 retryAfter = response.Headers.RetryAfter;
+                retryAt = retryAfter?.Date?.ToUniversalTime() ??
+                    (retryAfter?.Delta is { } delta ? DateTimeOffset.UtcNow.Add(delta) : null);
                 if (response.StatusCode == HttpStatusCode.TooManyRequests)
                     _diagnostics.RecordRateLimitResponse();
 
-                if (ShouldRetry(response.StatusCode) && attempt < _options.MaxRetries)
+                if (ShouldRetry(response.StatusCode) && attempt < _options.MaxRetries && CanWait(retryAt))
                 {
                     retryDelay = GetRetryDelay(response.Headers.RetryAfter, attempt);
                     _diagnostics.RecordRetry();
@@ -248,7 +254,7 @@ internal sealed class ResilientHttpClient : IDisposable
                 }
                 else if (!response.IsSuccessStatusCode)
                 {
-                    throw CreateStatusException(response.StatusCode, request.Uri);
+                    throw CreateStatusException(response.StatusCode, request.Uri, retryAt);
                 }
                 else
                 {
@@ -273,7 +279,7 @@ internal sealed class ResilientHttpClient : IDisposable
                     return body;
                 }
             }
-            catch (ProviderResponseException ex) when (ex.Error.Retryable && attempt < _options.MaxRetries)
+            catch (ProviderResponseException ex) when (ex.Error.Retryable && attempt < _options.MaxRetries && CanWait(retryAt))
             {
                 retryDelay = GetRetryDelay(retryAfter, attempt);
                 _diagnostics.RecordRetry();
@@ -286,11 +292,13 @@ internal sealed class ResilientHttpClient : IDisposable
                 var failure = new WikidataProviderException(ex.Error.Kind,
                     $"The provider rejected {request.Endpoint}: {ex.Error.Code}.", ex.StatusCode, ex.RequestUri)
                 {
+                    RetryAtUtc = retryAt,
                     ProviderCode = ex.Error.Code,
                     MissingEntityId = ex.Error.EntityId
                 };
                 stopwatch.Stop();
                 _diagnostics.RecordRequest(request.Host, request.Endpoint, stopwatch.Elapsed);
+                DeferHost(request.Host, failure);
                 _diagnostics.RecordFailure(failure.Kind, request.Endpoint, failure.Message);
                 Log(request, attempt, statusCode, stopwatch.Elapsed, fromCache: false, failure.Kind);
                 throw failure;
@@ -343,6 +351,7 @@ internal sealed class ResilientHttpClient : IDisposable
             {
                 stopwatch.Stop();
                 _diagnostics.RecordRequest(request.Host, request.Endpoint, stopwatch.Elapsed);
+                DeferHost(request.Host, ex);
                 _diagnostics.RecordFailure(ex.Kind, request.Endpoint, ex.Message);
                 Log(request, attempt, ex.StatusCode, stopwatch.Elapsed, fromCache: false, ex.Kind);
                 throw;
@@ -447,7 +456,36 @@ internal sealed class ResilientHttpClient : IDisposable
         return TimeSpan.FromMilliseconds(capped);
     }
 
-    private static WikidataProviderException CreateStatusException(HttpStatusCode statusCode, Uri requestUri)
+    private void DeferHost(string host, WikidataProviderException failure)
+    {
+        if (_options.MaxInlineRetryAfter is null || failure.RetryAtUtc is not { } until ||
+            failure.Kind is not (WikidataFailureKind.RateLimited or WikidataFailureKind.TransientNetworkFailure))
+            return;
+
+        lock (_requestGate)
+        {
+            if (!_deferredHosts.TryGetValue(host, out var existing) || until > existing)
+                _deferredHosts[host] = until;
+        }
+    }
+
+    private void CheckDeferredHost(string host)
+    {
+        if (_options.MaxInlineRetryAfter is null) return;
+        lock (_requestGate)
+        {
+            if (!_deferredHosts.TryGetValue(host, out var until)) return;
+            if (until > DateTimeOffset.UtcNow)
+                throw new WikidataProviderException(WikidataFailureKind.RateLimited,
+                    "The provider requested a pause.", HttpStatusCode.TooManyRequests) { RetryAtUtc = until };
+            _deferredHosts.Remove(host);
+        }
+    }
+
+    private bool CanWait(DateTimeOffset? retryAt) =>
+        retryAt is null || _options.MaxInlineRetryAfter is not { } max || retryAt.Value - DateTimeOffset.UtcNow <= max;
+
+    private static WikidataProviderException CreateStatusException(HttpStatusCode statusCode, Uri requestUri, DateTimeOffset? retryAt)
     {
         var kind = statusCode switch
         {
@@ -462,7 +500,7 @@ internal sealed class ResilientHttpClient : IDisposable
             kind,
             $"The provider returned HTTP {(int)statusCode} ({statusCode}) for {requestUri.Host}.",
             statusCode,
-            requestUri);
+            requestUri) { RetryAtUtc = retryAt };
     }
 
     private static WikidataProviderException CreateTransientException(Uri requestUri, Exception innerException)

@@ -10,7 +10,9 @@ Two NuGet packages:
 - `Tuvima.Wikidata` — core library, zero external dependencies
 - `Tuvima.Wikidata.AspNetCore` — W3C Reconciliation API middleware for ASP.NET Core
 
-## Architecture (v3.14.0)
+## Architecture (v3.15.0)
+
+Wikipedia summaries and sections follow redirects and verify the final page’s Wikidata item. A fragment belongs to its underlying page. A missing item, a different item or a disambiguation page yields no Wikipedia content for that candidate. Explicit fallback languages can supply a verified alternative. Use `await reconciler.Wikipedia.ResolveArticleQidAsync("en", "Douglas Adams")` to resolve an article title to its item. The method returns null for an unverified or ambiguous page. Check the item’s type before using it as a person.
 
 Version 3.14.0 overlaps independent bridge ID searches within the existing concurrency and host limits. A provider outage during title fallback returns `Failed` with a `FailureKind`. `WikidataProviderException.RetryAtUtc` and `BridgeResolutionResult.RetryAtUtc` expose the provider deadline when present. Set `WikidataReconcilerOptions.MaxInlineRetryAfter` to return longer waits to a scheduler and defer new uncached calls to that host until the deadline. The default `null` keeps inline retries.
 
@@ -20,7 +22,7 @@ Version 3.14.0 overlaps independent bridge ID searches within the existing concu
 WikidataReconciler (facade, owns ReconcilerContext)
 ├── Reconcile    → ReconciliationService   (reconcile + batch + stream + suggest)
 ├── Entities     → EntityService           (entities, properties, external ID, labels, images, revisions, changes)
-├── Wikipedia    → WikipediaService        (URLs, summaries, sections, subsection extraction)
+├── Wikipedia    → WikipediaService        (article identity, URLs, summaries, sections, subsection extraction)
 ├── Editions     → EditionService          (P747 editions, P629 work-for-edition)
 ├── Children     → ChildrenService         (generic TraverseChildrenAsync, ChildEntityManifest builder)
 ├── Authors      → AuthorsService          (multi-author split + pen-name resolution)
@@ -128,7 +130,7 @@ src/
 │   ├── Services/                            # Sub-service facade layer (v2.0.0)
 │   │   ├── ReconciliationService.cs         # Reconcile, batch, stream, suggest
 │   │   ├── EntityService.cs                 # Entities, properties, external ID, labels, images, revisions, changes
-│   │   ├── WikipediaService.cs              # URLs, summaries, sections, subsection extraction
+│   │   ├── WikipediaService.cs              # article identity, URLs, summaries, sections, subsection extraction
 │   │   ├── EditionService.cs                # P747 editions, P629 work-for-edition
 │   │   ├── ChildrenService.cs               # TraverseChildrenAsync (generic) + GetChildEntitiesAsync (manifest)
 │   │   ├── AuthorsService.cs                # ResolveAsync — multi-author split + pen-name detection
@@ -234,6 +236,7 @@ New code should call sub-services via `reconciler.{Service}.{Method}(...)`. All 
 
 | Method | Purpose |
 |---|---|
+| `ResolveArticleQidAsync(language, title)` | Final article item, or null for an unverified page |
 | `GetWikipediaUrlsAsync(qids)` | QID → Wikipedia article URL via sitelinks |
 | `GetWikipediaSummariesAsync(qids)` | Wikipedia article summaries (extract, thumbnail, URL) |
 | `GetWikipediaSummariesAsync(qids, lang, fallbacks)` | Wikipedia summaries with language fallback |

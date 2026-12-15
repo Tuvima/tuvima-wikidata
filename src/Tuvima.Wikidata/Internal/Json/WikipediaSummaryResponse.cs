@@ -58,6 +58,22 @@ internal sealed class WikipediaSummaryBatchQuery
 
 internal sealed class WikipediaSummaryBatchPage
 {
+    [JsonPropertyName("pageid")]
+    public long PageId { get; set; }
+
+    [JsonPropertyName("pageprops")]
+    public Dictionary<string, System.Text.Json.JsonElement>? Properties { get; set; }
+
+    public string? VerifiedItem()
+    {
+        if (Missing || Properties is null || Properties.ContainsKey("disambiguation") ||
+            !Properties.TryGetValue("wikibase_item", out var item) ||
+            item.ValueKind != System.Text.Json.JsonValueKind.String)
+            return null;
+
+        return item.GetString();
+    }
+
     [JsonPropertyName("title")]
     public string Title { get; set; } = "";
 

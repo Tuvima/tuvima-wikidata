@@ -51,33 +51,7 @@ public sealed class WikipediaService
     public async Task<IReadOnlyList<WikipediaSummary>> GetWikipediaSummariesAsync(
         IReadOnlyList<string> qids, string language = "en", CancellationToken cancellationToken = default)
     {
-        var entities = await _ctx.EntityFetcher.FetchEntitiesWithSitelinksAsync(qids, language, cancellationToken)
-            .ConfigureAwait(false);
-
-        var siteKey = $"{language}wiki";
-        var titleToQid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var (id, entity) in entities)
-        {
-            if (entity.Sitelinks?.TryGetValue(siteKey, out var sitelink) == true &&
-                !string.IsNullOrEmpty(sitelink.Title))
-            {
-                titleToQid[sitelink.Title] = id;
-            }
-            else
-            {
-                _ctx.Diagnostics.RecordFailure(
-                    WikidataFailureKind.NoSitelink,
-                    "wikipedia.summary",
-                    $"No {language} Wikipedia sitelink exists for {id}.",
-                    id);
-            }
-        }
-
-        if (titleToQid.Count == 0)
-            return [];
-
-        return await FetchSummaryBatchesAsync(titleToQid, language, includeLanguage: false, cancellationToken)
+        return await FetchSummariesAsync(qids, language, [language], false, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -92,51 +66,48 @@ public sealed class WikipediaService
             ? new List<string> { language }.Concat(fallbackLanguages.Where(l => !string.Equals(l, language, StringComparison.OrdinalIgnoreCase))).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
             : LanguageFallback.GetFallbackChain(language);
 
+        return await FetchSummariesAsync(qids, language, langChain, true, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<WikipediaSummary>> FetchSummariesAsync(
+        IReadOnlyList<string> qids, string language, IEnumerable<string> languages,
+        bool includeLanguage, CancellationToken cancellationToken, ISet<string>? linked = null)
+    {
         var entities = await _ctx.EntityFetcher.FetchEntitiesWithSitelinksAsync(qids, language, cancellationToken)
             .ConfigureAwait(false);
-
-        var qidToLangTitle = new Dictionary<string, (string Language, string Title)>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var (id, entity) in entities)
+        var results = new Dictionary<string, WikipediaSummary>(StringComparer.OrdinalIgnoreCase);
+        linked ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pending = new HashSet<string>(entities.Keys, StringComparer.OrdinalIgnoreCase);
+        foreach (var lang in languages)
         {
-            if (entity.Sitelinks is not null)
+            var requests = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var id in pending)
             {
-                foreach (var lang in langChain)
+                if (entities[id].Sitelinks?.TryGetValue($"{lang}wiki", out var link) == true &&
+                    !string.IsNullOrWhiteSpace(link.Title))
                 {
-                    var siteKey = $"{lang}wiki";
-                    if (entity.Sitelinks.TryGetValue(siteKey, out var sitelink) && !string.IsNullOrEmpty(sitelink.Title))
-                    {
-                        qidToLangTitle[id] = (lang, sitelink.Title);
-                        break;
-                    }
+                    requests[id] = ArticleTitle(link.Title);
+                    linked.Add(id);
                 }
             }
 
-            if (!qidToLangTitle.ContainsKey(id))
+            foreach (var summary in await FetchSummaryBatchesAsync(requests, lang, includeLanguage, cancellationToken)
+                .ConfigureAwait(false))
             {
-                _ctx.Diagnostics.RecordFailure(
-                    WikidataFailureKind.NoSitelink,
-                    "wikipedia.summary",
-                    $"No Wikipedia sitelink exists for {id} in the configured fallback chain.",
-                    id);
+                results[summary.EntityId] = summary;
+                pending.Remove(summary.EntityId);
             }
+            if (pending.Count == 0)
+                break;
         }
-
-        if (qidToLangTitle.Count == 0)
-            return [];
-
-        var grouped = qidToLangTitle
-            .GroupBy(kvp => kvp.Value.Language, StringComparer.OrdinalIgnoreCase).ToArray();
-        var fetched = await BoundedAsync.SelectAsync(grouped, _ctx.Options.MaxConcurrency,
-            (group, token) =>
-            {
-                var titleToQid = group.ToDictionary(
-                    kvp => kvp.Value.Title,
-                    kvp => kvp.Key,
-                    StringComparer.OrdinalIgnoreCase);
-                return FetchSummaryBatchesAsync(titleToQid, group.Key, includeLanguage: true, token);
-            }, cancellationToken).ConfigureAwait(false);
-        return fetched.SelectMany(s => s).ToList();
+        foreach (var id in pending)
+        {
+            var hasLink = linked.Contains(id);
+            _ctx.Diagnostics.RecordFailure(hasLink ? WikidataFailureKind.NotFound : WikidataFailureKind.NoSitelink,
+                "wikipedia.summary", hasLink ? "No verified article extract." : "No sitelink in the requested languages.", id);
+        }
+        return results.Values.ToList();
     }
 
     /// <summary>
@@ -177,9 +148,15 @@ public sealed class WikipediaService
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var summaries = fallbackLanguages is null
-            ? await GetWikipediaSummariesAsync(distinct, language, cancellationToken).ConfigureAwait(false)
-            : await GetWikipediaSummariesAsync(distinct, language, fallbackLanguages, cancellationToken).ConfigureAwait(false);
+        var linked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IEnumerable<string> languages = fallbackLanguages switch
+        {
+            null => [language],
+            { Count: 0 } => LanguageFallback.GetFallbackChain(language),
+            _ => fallbackLanguages.Prepend(language).Distinct(StringComparer.OrdinalIgnoreCase)
+        };
+        var summaries = await FetchSummariesAsync(distinct, language, languages, true, cancellationToken, linked)
+            .ConfigureAwait(false);
 
         var byQid = summaries.ToDictionary(s => s.EntityId, StringComparer.OrdinalIgnoreCase);
         var results = new Dictionary<string, WikipediaSummaryResult>(StringComparer.OrdinalIgnoreCase);
@@ -206,8 +183,8 @@ public sealed class WikipediaService
                     EntityId = qid,
                     Found = false,
                     Language = language,
-                    FailureKind = WikidataFailureKind.NoSitelink,
-                    FailureMessage = "No Wikipedia page or summary exists for the requested QID in the configured language fallback chain."
+                    FailureKind = linked.Contains(qid) ? WikidataFailureKind.NotFound : WikidataFailureKind.NoSitelink,
+                    FailureMessage = "No verified Wikipedia summary was available for the requested QID in the configured language fallback chain."
                 };
             }
         }
@@ -265,14 +242,14 @@ public sealed class WikipediaService
     }
 
     private async Task<IReadOnlyList<WikipediaSummary>> FetchSummaryBatchesAsync(
-        IReadOnlyDictionary<string, string> titleToQid,
+        IReadOnlyDictionary<string, string> requestedTitles,
         string language,
         bool includeLanguage,
         CancellationToken cancellationToken)
     {
         var results = new List<WikipediaSummary>();
         var batchSize = Math.Clamp(_ctx.Options.WikipediaRateLimit.MaxBatchSize, 1, 50);
-        var titles = titleToQid.Keys
+        var titles = requestedTitles.Values.Distinct(StringComparer.Ordinal)
             .OrderBy(title => title, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
@@ -282,39 +259,17 @@ public sealed class WikipediaService
             _ctx.Diagnostics.RecordBatch("wikipedia.summary", batch.Count);
 
             var titlesParam = string.Join('|', batch);
-            var url = $"https://{language}.wikipedia.org/w/api.php?action=query" +
-                      "&prop=extracts|pageimages|info|description" +
-                      "&exintro=1&explaintext=1&pithumbsize=320&piprop=thumbnail&inprop=url" +
-                      $"&redirects=1&format=json&formatversion=2&titles={Uri.EscapeDataString(titlesParam)}";
-
-            var json = await _ctx.ResilientClient.GetStringAsync(url, cancellationToken)
-                .ConfigureAwait(false);
-            var response = ProviderJson.Deserialize(
-                json,
-                WikidataJsonContext.Default.WikipediaSummaryBatchResponse,
-                "wikipedia.summary");
-
-            if (response?.Query?.Pages is not { Count: > 0 } pages)
+            var query = await QueryPagesAsync(language, titlesParam, true, cancellationToken).ConfigureAwait(false);
+            if (query?.Pages is null)
                 continue;
 
-            var titleLookup = BuildTitleLookup(titleToQid, response.Query);
-
-            foreach (var page in pages)
+            foreach (var page in query.Pages)
             {
-                if (page.Missing || string.IsNullOrWhiteSpace(page.Extract))
-                {
-                    if (TryResolveQidForTitle(page.Title, titleLookup, out var missingQid))
-                    {
-                        _ctx.Diagnostics.RecordFailure(
-                            WikidataFailureKind.NotFound,
-                            "wikipedia.summary",
-                            $"Wikipedia summary was not found for {page.Title}.",
-                            missingQid);
-                    }
-                    continue;
-                }
-
-                if (!TryResolveQidForTitle(page.Title, titleLookup, out var qid))
+                // Several sitelinks can redirect to one article. Only its own item may receive the extract.
+                var qid = page.VerifiedItem();
+                if (qid is null || !requestedTitles.TryGetValue(qid, out var requested) ||
+                    !batch.Contains(requested) || !ResolvesTo(query, requested, page.Title) ||
+                    string.IsNullOrWhiteSpace(page.Extract))
                     continue;
 
                 results.Add(new WikipediaSummary
@@ -334,38 +289,60 @@ public sealed class WikipediaService
         return results;
     }
 
-    private static Dictionary<string, string> BuildTitleLookup(
-        IReadOnlyDictionary<string, string> titleToQid,
-        WikipediaSummaryBatchQuery query)
-    {
-        var lookup = new Dictionary<string, string>(titleToQid, StringComparer.OrdinalIgnoreCase);
-        AddTitleMappings(lookup, query.Normalized);
-        AddTitleMappings(lookup, query.Redirects);
-        return lookup;
-    }
+    // A section anchor has no independent Wikidata identity.
+    private static string ArticleTitle(string title) => title.Split('#', 2)[0].Replace('_', ' ');
 
-    private static void AddTitleMappings(Dictionary<string, string> lookup, List<WikipediaTitleMap>? mappings)
+    private static bool ResolvesTo(WikipediaSummaryBatchQuery query, string requested, string target)
     {
-        if (mappings is null)
-            return;
-
-        foreach (var mapping in mappings)
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        while (visited.Add(requested))
         {
-            if (lookup.TryGetValue(mapping.From, out var qid))
-                lookup[mapping.To] = qid;
+            var mapping = query.Normalized?.FirstOrDefault(m => m.From == requested)
+                ?? query.Redirects?.FirstOrDefault(m => m.From == requested);
+            if (mapping is null)
+                return requested == target;
+            requested = mapping.To;
         }
+        return false;
     }
 
-    private static bool TryResolveQidForTitle(
-        string title,
-        IReadOnlyDictionary<string, string> titleLookup,
-        out string qid)
+    private async Task<WikipediaSummaryBatchQuery?> QueryPagesAsync(
+        string language, string titles, bool extract, CancellationToken token)
     {
-        if (titleLookup.TryGetValue(title, out qid!))
-            return true;
+        var props = extract ? "extracts|pageimages|info|description|pageprops" : "info|pageprops";
+        var url = $"https://{language}.wikipedia.org/w/api.php?action=query&prop={props}" +
+                  "&ppprop=wikibase_item|disambiguation&inprop=url&redirects=1&format=json&formatversion=2" +
+                  (extract ? "&exintro=1&explaintext=1&exlimit=max&pithumbsize=320&piprop=thumbnail" : "") +
+                  $"&titles={Uri.EscapeDataString(titles)}";
+        var json = await _ctx.ResilientClient.GetStringAsync(url, token).ConfigureAwait(false);
+        return ProviderJson.Deserialize(json, WikidataJsonContext.Default.WikipediaSummaryBatchResponse,
+            "wikipedia.summary")?.Query;
+    }
 
-        qid = "";
-        return false;
+    /// <summary>Resolves one Wikipedia article to its final non-disambiguation Wikidata item.</summary>
+    public async Task<string?> ResolveArticleQidAsync(string language, string title, CancellationToken cancellationToken = default)
+    {
+        var page = await ResolvePageAsync(language, title, cancellationToken).ConfigureAwait(false);
+        return page?.VerifiedItem();
+    }
+
+    private async Task<WikipediaSummaryBatchPage?> ResolvePageAsync(string language, string title, CancellationToken token)
+    {
+        var requested = ArticleTitle(title);
+        if (string.IsNullOrWhiteSpace(requested) || requested.Contains('|') ||
+            !System.Text.RegularExpressions.Regex.IsMatch(language, @"\A[a-z][a-z0-9-]{0,30}\z"))
+            return null;
+        var query = await QueryPagesAsync(language, requested, false, token).ConfigureAwait(false);
+        if (query?.Pages is not [var page] || !ResolvesTo(query, requested, page.Title))
+            return null;
+        return page;
+    }
+
+    private async Task<long?> VerifiedPageIdAsync(string qid, string language, string title, CancellationToken token)
+    {
+        var page = await ResolvePageAsync(language, title, token).ConfigureAwait(false);
+        return page is { PageId: > 0 } && string.Equals(page.VerifiedItem(), qid, StringComparison.OrdinalIgnoreCase)
+            ? page.PageId : null;
     }
 
     /// <summary>
@@ -379,14 +356,14 @@ public sealed class WikipediaService
             .ConfigureAwait(false);
 
         var siteKey = $"{language}wiki";
-        var titleToQid = new Dictionary<string, string>();
+        var qidToTitle = new Dictionary<string, string>();
 
         foreach (var (id, entity) in entities)
         {
             if (entity.Sitelinks?.TryGetValue(siteKey, out var sitelink) == true &&
                 !string.IsNullOrEmpty(sitelink.Title))
             {
-                titleToQid[sitelink.Title] = id;
+                qidToTitle[id] = sitelink.Title;
             }
             else
             {
@@ -398,17 +375,20 @@ public sealed class WikipediaService
             }
         }
 
-        if (titleToQid.Count == 0)
+        if (qidToTitle.Count == 0)
             return new Dictionary<string, IReadOnlyList<WikipediaSection>>();
 
         var result = new Dictionary<string, IReadOnlyList<WikipediaSection>>(StringComparer.OrdinalIgnoreCase);
 
-        var fetched = await BoundedAsync.SelectAsync(titleToQid.ToArray(), _ctx.Options.MaxConcurrency, async (kvp, token) =>
+        var fetched = await BoundedAsync.SelectAsync(qidToTitle.ToArray(), _ctx.Options.MaxConcurrency, async (kvp, token) =>
         {
             try
             {
+                var pageId = await VerifiedPageIdAsync(kvp.Key, language, kvp.Value, token).ConfigureAwait(false);
+                if (pageId is null)
+                    return (Qid: kvp.Key, Sections: (IReadOnlyList<WikipediaSection>?)null);
                 var url = $"https://{language}.wikipedia.org/w/api.php?action=parse" +
-                          $"&page={Uri.EscapeDataString(kvp.Key)}&prop=tocdata&format=json";
+                          $"&pageid={pageId}&prop=tocdata&format=json";
                 var json = await _ctx.ResilientClient.GetStringAsync(url, token)
                     .ConfigureAwait(false);
                 var response = ProviderJson.Deserialize(
@@ -418,7 +398,7 @@ public sealed class WikipediaService
 
                 if (response?.Parse?.TocData?.Sections is { Count: > 0 } sections)
                 {
-                    return (Qid: kvp.Value, Sections: (IReadOnlyList<WikipediaSection>)sections
+                    return (Qid: kvp.Key, Sections: (IReadOnlyList<WikipediaSection>)sections
                         .Select(s => new WikipediaSection
                         {
                             Title = HtmlTextExtractor.StripInlineHtml(s.Line),
@@ -442,7 +422,7 @@ public sealed class WikipediaService
             {
                 // Skip on failure
             }
-            return (Qid: kvp.Value, Sections: (IReadOnlyList<WikipediaSection>?)null);
+            return (Qid: kvp.Key, Sections: (IReadOnlyList<WikipediaSection>?)null);
         }, cancellationToken).ConfigureAwait(false);
         foreach (var item in fetched)
         {
@@ -460,11 +440,11 @@ public sealed class WikipediaService
         string qid, int sectionIndex, string language = "en",
         CancellationToken cancellationToken = default)
     {
-        var pageTitle = await ResolveWikipediaTitle(qid, language, cancellationToken).ConfigureAwait(false);
-        if (pageTitle is null)
+        var pageId = await ResolveWikipediaPageIdAsync(qid, language, cancellationToken).ConfigureAwait(false);
+        if (pageId is null)
             return null;
 
-        var text = await FetchSectionText(pageTitle, sectionIndex, language, cancellationToken)
+        var text = await FetchSectionText(pageId.Value, sectionIndex, language, cancellationToken)
             .ConfigureAwait(false);
         if (text is null)
             return null;
@@ -505,13 +485,13 @@ public sealed class WikipediaService
             sectionIndices.Add((s.Index, s.Title));
         }
 
-        var pageTitle = await ResolveWikipediaTitle(qid, language, cancellationToken).ConfigureAwait(false);
-        if (pageTitle is null)
+        var pageId = await ResolveWikipediaPageIdAsync(qid, language, cancellationToken).ConfigureAwait(false);
+        if (pageId is null)
             return null;
 
         var results = await BoundedAsync.SelectAsync(sectionIndices, _ctx.Options.MaxConcurrency, async (si, token) =>
         {
-            var text = await FetchSectionText(pageTitle, si.Index, language, token)
+            var text = await FetchSectionText(pageId.Value, si.Index, language, token)
                 .ConfigureAwait(false);
             if (text is not null)
                 text = HtmlTextExtractor.StripLeadingHeading(text);
@@ -526,7 +506,7 @@ public sealed class WikipediaService
         return content.Count > 0 ? content : null;
     }
 
-    private async Task<string?> ResolveWikipediaTitle(string qid, string language, CancellationToken cancellationToken)
+    private async Task<long?> ResolveWikipediaPageIdAsync(string qid, string language, CancellationToken cancellationToken)
     {
         var entities = await _ctx.EntityFetcher.FetchEntitiesWithSitelinksAsync([qid], language, cancellationToken)
             .ConfigureAwait(false);
@@ -544,15 +524,15 @@ public sealed class WikipediaService
             return null;
         }
 
-        return sitelink.Title;
+        return await VerifiedPageIdAsync(qid, language, sitelink.Title, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<string?> FetchSectionText(string pageTitle, int sectionIndex, string language, CancellationToken cancellationToken)
+    private async Task<string?> FetchSectionText(long pageId, int sectionIndex, string language, CancellationToken cancellationToken)
     {
         try
         {
             var url = $"https://{language}.wikipedia.org/w/api.php?action=parse" +
-                      $"&page={Uri.EscapeDataString(pageTitle)}&section={sectionIndex}" +
+                      $"&pageid={pageId}&section={sectionIndex}" +
                       "&prop=text&format=json";
             var json = await _ctx.ResilientClient.GetStringAsync(url, cancellationToken)
                 .ConfigureAwait(false);

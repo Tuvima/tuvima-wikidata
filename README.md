@@ -52,6 +52,7 @@ Guides, reference, migration guides and the changelog live at **[docs.tuvima.com
 
 | Version | Type | Notes |
 |---|---|---|
+| `3.15.0` (unreleased) | Minor | Verify Wikipedia article identity and resolve article titles to QIDs. |
 | `3.14.0` | Minor | Version 3.14.0 overlaps independent bridge ID searches within the existing concurrency and host limits. A provider outage during title fallback returns `Failed` with a `FailureKind`. `WikidataProviderException.RetryAtUtc` and `BridgeResolutionResult.RetryAtUtc` expose the provider deadline when present. Set `WikidataReconcilerOptions.MaxInlineRetryAfter` to return longer waits to a scheduler and defer new uncached calls to that host until the deadline. The default `null` keeps inline retries. |
 | `3.13.0` | Minor | Fewer requests per lookup. A person search now skips the unfiltered full-text search (new request option `TypeFilteredSearchOnly`, set by `Persons`; the autocomplete and the type-filtered full-text search already cover people), and a musical-group role asks all its allowed types in one request instead of one each. Requests for an entity's claims or sitelinks now fetch the entity once in full (labels, descriptions, aliases, claims, sitelinks, all languages; new option `WidenEntityFetches`, on by default), so one fetch answers every later request for any part of it from memory and callers who asked for different parts share the same combined requests. |
 | `3.12.0` | Minor | `Persons.SearchAsync` and `SearchBatchAsync` no longer fetch the best hit's details when its score is below `AcceptThreshold`: such a result is still `Found = false` with its `Qid`, `CanonicalName` and `Score`, but its `Occupations`, `NotableWorks`, `IsGroup` and `GroupMembers` stay empty. One request fewer for every person that is not matched. |
@@ -123,6 +124,8 @@ Match text to Wikidata entities with dual-search, fuzzy matching, type filtering
 [Reconciliation guide](https://docs.tuvima.com/libraries/wikidata/reconciliation/) — type filtering, property constraints, batch processing, streaming, scoring breakdown
 
 ### Entity Data & Wikipedia Content
+
+Wikipedia summaries and sections follow redirects and verify the final page’s Wikidata item. A fragment belongs to its underlying page. A missing item, a different item or a disambiguation page yields no Wikipedia content for that candidate. Explicit fallback languages can supply a verified alternative. Use `await reconciler.Wikipedia.ResolveArticleQidAsync("en", "Douglas Adams")` to resolve an article title to its item. The method returns null for an unverified or ambiguous page. Check the item’s type before using it as a person.
 Fetch structured entity data, Wikipedia summaries and sections, images, revision history, editions, and child entities.
 
 [Entity data guide](https://docs.tuvima.com/libraries/wikidata/entity-data/) — entity fetching, Wikipedia content, staleness detection, edition discovery, child entities

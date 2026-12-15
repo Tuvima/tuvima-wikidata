@@ -339,6 +339,7 @@ public class HttpPipelineTests
                 pages = titles.Select(title => new
                 {
                     title,
+                    pageprops = new { wikibase_item = title switch { "Article One" => "Q1", "Article Two" => "Q2", _ => "Q3" } },
                     extract = $"Summary for {title}",
                     description = $"Description for {title}",
                     fullurl = $"https://en.wikipedia.org/wiki/{Uri.EscapeDataString(title)}"

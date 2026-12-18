@@ -29,15 +29,40 @@ public class SeriesManifestIntegrationTests : IDisposable
         Assert.NotEmpty(manifest.Items);
         Assert.Contains(manifest.Items, item => item.Label?.Contains("Leviathan Wakes", StringComparison.OrdinalIgnoreCase) == true);
         Assert.Contains(manifest.Items, item => item.Label?.Contains("Caliban", StringComparison.OrdinalIgnoreCase) == true);
-        Assert.Contains(manifest.Items, item =>
-            item.Label?.Contains("The Churn", StringComparison.OrdinalIgnoreCase) == true
-            && item.MembershipScope == SeriesManifestItemScope.Supplementary);
+        var evidence = string.Join(Environment.NewLine, manifest.Items.Select(item =>
+            $"{item.Qid} {item.Label}: {item.MembershipScope}, expanded={item.IsExpandedFromCollection}, " +
+            $"parent={item.ParentCollectionQid} {item.ParentCollectionLabel}, " +
+            $"ordinal={item.RawSeriesOrdinal}@{item.OrdinalScopeQid}, sources={string.Join(',', item.SourceProperties)}"));
+        var churn = manifest.Items.Where(item =>
+            item.Label?.Contains("The Churn", StringComparison.OrdinalIgnoreCase) == true).ToList();
+        Assert.True(churn.Count == 1, $"Expected one row for The Churn.\n{evidence}");
+        var story = churn[0];
+        if (story.IsExpandedFromCollection)
+        {
+            // Collection expansion takes precedence over an unnumbered part-of link.
+            Assert.True(
+                story.MembershipScope == SeriesManifestItemScope.CollectedContent
+                && !string.IsNullOrWhiteSpace(story.ParentCollectionQid)
+                && story.ParentCollectionLabel?.Replace('’', '\'').Contains("Memory's Legion", StringComparison.OrdinalIgnoreCase) == true
+                && story.SourceProperties.Contains("P527")
+                && story.Relationships.Any(r => r.PropertyId == "P527" && r.Direction == "Incoming"
+                    && r.TargetQid == story.ParentCollectionQid),
+                $"Expected The Churn as collected content of Memory's Legion.\n{evidence}");
+        }
+        else
+        {
+            Assert.True(
+                story.MembershipScope == SeriesManifestItemScope.Supplementary
+                && story.SourceProperties.Contains("P361")
+                && story.Relationships.Any(r => r.PropertyId == "P361" && r.Direction == "Outgoing"
+                    && r.TargetQid == manifest.SeriesQid),
+                $"Expected a direct supplementary link from The Churn to The Expanse.\n{evidence}");
+        }
         Assert.True(
             manifest.ExpectedCounts.Any(fact =>
                 fact.Scope == SeriesManifestItemScope.MainSequence
                 && fact.Count == 9),
-            string.Join(" | ", manifest.Items.Select(item =>
-                $"{item.Qid}:{item.Label}:{item.MembershipScope}:{item.RawSeriesOrdinal}:{string.Join(',', item.SourceProperties)}")));
+            evidence);
         Assert.All(manifest.Items, item => Assert.NotEmpty(item.SourceProperties));
         Assert.True(
             manifest.Items.Any(item => item.IsExpandedFromCollection || item.IsCollection || item.Relationships.Count > 0) ||

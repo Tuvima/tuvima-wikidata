@@ -42,7 +42,13 @@ This is the first .NET Wikidata reconciliation library, filling a gap in the eco
 
 Current release: `3.14.0`
 
-Current offline validation: 304 passing tests on each of .NET 8 and .NET 10 (608 executions). Live integration tests run separately against Wikimedia services.
+Live integration tests run separately against Wikimedia services. The GitHub Actions job summary classifies each failed test using its own error, so provider lag cannot hide an unrelated assertion failure.
+
+- **Possible regression** means an assertion or unexpected error needs investigation. Check the named tests in the integration log before attributing the failure to the provider.
+- **Inconclusive network failures** means a transport failure could have come from the runner, the network or the provider.
+- **Provider errors only** means every failed test reported an explicit signal such as replication lag, throttling or an HTTP 5xx response. The affected behavior remains unverified until a healthy run.
+
+These labels explain failures without changing the test exit code. The live job remains advisory. Offline tests on .NET 8 and .NET 10 still gate releases. Missing or inconsistent results are reported as an incomplete run. No additional live probes or retries are used.
 
 ## Documentation
 

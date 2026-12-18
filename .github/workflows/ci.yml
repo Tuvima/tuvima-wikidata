@@ -38,6 +38,11 @@ jobs:
       - name: Run unit tests
         run: dotnet test --no-build --configuration Release --framework ${{ matrix.framework }} --filter "Category!=Integration" --verbosity normal --logger trx --results-directory ./TestResults/${{ matrix.framework }}
 
+      - name: Verify live check reporting offline
+        if: matrix.framework == 'net10.0'
+        shell: pwsh
+        run: ./.github/scripts/test-live-report.ps1
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -57,7 +62,13 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Run integration tests on .NET 10
-        run: dotnet test --configuration Release --framework net10.0 --filter "Category=Integration" --verbosity normal
+        id: live
+        run: dotnet test --configuration Release --framework net10.0 --filter "Category=Integration" --verbosity normal --logger "trx;LogFileName=live.trx" --results-directory ./TestResults/live
+
+      - name: Explain live test outcomes
+        if: ${{ !cancelled() && steps.live.outcome != 'skipped' }}
+        shell: pwsh
+        run: ./.github/scripts/live-report.ps1 -Path ./TestResults/live/live.trx -Outcome '${{ steps.live.outcome }}'
 
   pack:
     runs-on: ubuntu-latest

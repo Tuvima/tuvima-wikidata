@@ -244,6 +244,32 @@ public class SeriesManifestServiceTests
     }
 
     [Fact]
+    public async Task GetManifestAsync_ExpandedPartOfMember_PreservesBothPathsAsCollectedContent()
+    {
+        using var reconciler = CreateReconciler(
+            new()
+            {
+                ["QSeries"] = Entity("QSeries", "Series", Claims(ItemClaim("P527", "QVolume"))),
+                ["QVolume"] = Entity("QVolume", "Volume", Claims(ItemClaim("P527", "QStory", "2"))),
+                ["QStory"] = Entity("QStory", "Story", Claims(ItemClaim("P361", "QSeries")))
+            },
+            p361: ["QStory"]);
+
+        var manifest = await reconciler.Series.GetManifestAsync("QSeries");
+
+        var story = Assert.Single(manifest.Items, item => item.Qid == "QStory");
+        Assert.True(story.IsExpandedFromCollection);
+        Assert.Equal(SeriesManifestItemScope.CollectedContent, story.MembershipScope);
+        Assert.Equal("QVolume", story.ParentCollectionQid);
+        Assert.Equal("Volume", story.ParentCollectionLabel);
+        Assert.Equal("QVolume", story.OrdinalScopeQid);
+        Assert.Contains("P361", story.SourceProperties);
+        Assert.Contains("P527", story.SourceProperties);
+        Assert.Contains(story.Relationships, r => r.PropertyId == "P361" && r.Direction == "Outgoing" && r.TargetQid == "QSeries");
+        Assert.Contains(story.Relationships, r => r.PropertyId == "P527" && r.Direction == "Incoming" && r.TargetQid == "QVolume");
+    }
+
+    [Fact]
     public async Task GetManifestAsync_ExpandedChildWithoutRootOrdinal_RemainsCollectedContent()
     {
         using var reconciler = CreateReconciler(
